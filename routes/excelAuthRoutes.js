@@ -1,24 +1,34 @@
 // routes/excelAuthRoutes.js
 
 const express = require("express");
-const crypto = require("crypto");
 const qs = require("qs");
 const axios = require("axios");
 const pool = require("../config/db");
+const {
+  saveExcelTokens
+} = require("../services/excel/excelGraphService");
 
 const router = express.Router();
 
+function getFrontendUrl() {
+  return process.env.FRONTEND_BASE_URL || process.env.APP_BASE_URL || "http://localhost:3000";
+}
 
-/*
-----------------------------------------
-START MICROSOFT EXCEL AUTH
-----------------------------------------
-*/
-router.get("/excel", (req, res) => {
-
+router.get("/excel", async (req, res) => {
   try {
+    const { realmId, excelUser, fileId, state } = req.query;
 
-    const state = crypto.randomBytes(16).toString("hex");
+    if (!realmId || !excelUser || !fileId || !state) {
+      return res.status(400).send("Missing realmId, excelUser, fileId, or state");
+    }
+
+    req.session = req.session || {};
+    req.session.excelOAuthState = state;
+    req.session.pendingExcelConfig = {
+      realmId: String(realmId),
+      excelUser: String(excelUser).trim().toLowerCase(),
+      fileId: String(fileId).trim()
+    };
 
     const params = qs.stringify({
       client_id: process.env.GRAPH_CLIENT_ID,
@@ -32,50 +42,35 @@ router.get("/excel", (req, res) => {
     const authUrl =
       `https://login.microsoftonline.com/${process.env.GRAPH_TENANT_ID}/oauth2/v2.0/authorize?${params}`;
 
-    console.log("Redirecting to Microsoft login:");
-    console.log(authUrl);
-
-    res.redirect(authUrl);
-
+    return res.redirect(authUrl);
   } catch (error) {
-
     console.error("Excel OAuth start error:", error.message);
-
-    res.status(500).send("Unable to start Microsoft authentication");
-
+    return res.status(500).send("Unable to start Microsoft authentication");
   }
-
 });
 
-
-/*
-----------------------------------------
-MICROSOFT CALLBACK
-----------------------------------------
-*/
 router.get("/excel/callback", async (req, res) => {
-
   try {
-
-    const { code, error, error_description } = req.query;
+    const { code, error, error_description, state } = req.query;
 
     if (error) {
-      console.error("Microsoft OAuth error:", error_description);
-      return res.status(400).send(error_description);
+      return res.redirect(`${getFrontendUrl()}/?excel_error=${encodeURIComponent(error_description || error)}`);
     }
 
     if (!code) {
-      return res.status(400).send("Missing authorization code");
+      return res.redirect(`${getFrontendUrl()}/?excel_error=missing_code`);
     }
 
-    console.log("Microsoft OAuth callback received");
+    if (!req.session || state !== req.session.excelOAuthState) {
+      return res.redirect(`${getFrontendUrl()}/?excel_error=invalid_state`);
+    }
 
-    /*
-    ----------------------------------------
-    EXCHANGE CODE FOR TOKEN
-    ----------------------------------------
-    */
+    const pending = req.session.pendingExcelConfig;
+    if (!pending?.realmId || !pending?.excelUser || !pending?.fileId) {
+      return res.redirect(`${getFrontendUrl()}/?excel_error=missing_pending_config`);
+    }
 
+    // Exchange code for token
     const tokenResponse = await axios.post(
       `https://login.microsoftonline.com/${process.env.GRAPH_TENANT_ID}/oauth2/v2.0/token`,
       qs.stringify({
@@ -93,129 +88,92 @@ router.get("/excel/callback", async (req, res) => {
       }
     );
 
-    const t = tokenResponse.data;
+    const tokenData = tokenResponse.data;
 
-    /*
-    ----------------------------------------
-    GET MICROSOFT USER
-    ----------------------------------------
-    */
-
-    const userResponse = await axios.get(
-      "https://graph.microsoft.com/v1.0/me",
-      {
-        headers: {
-          Authorization: `Bearer ${t.access_token}`
-        }
+    // Get actual signed-in Microsoft user
+    const userResponse = await axios.get("https://graph.microsoft.com/v1.0/me", {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`
       }
-    );
-
-    const user = userResponse.data;
-
-    const excelUser = user.userPrincipalName;
-
-    console.log("Microsoft user connected:", excelUser);
-
-
-    /*
-    ----------------------------------------
-    FIND EXCEL FILE
-    ----------------------------------------
-    */
-
-    // optional file name search
-    const searchName = req.query.file || "QBO-Sync";
-
-    const fileSearch = await axios.get(
-      `https://graph.microsoft.com/v1.0/me/drive/root/search(q='${searchName}')`,
-      {
-        headers: {
-          Authorization: `Bearer ${t.access_token}`
-        }
-      }
-    );
-
-    let excelFileId = null;
-    let fileName = null;
-
-    if (fileSearch.data.value.length) {
-
-      const file = fileSearch.data.value[0];
-
-      excelFileId = file.id;
-      fileName = file.name;
-
-      console.log("Excel file found:", fileName);
-      console.log("Excel file ID:", excelFileId);
-
-    } else {
-
-      console.log("No Excel file found with name:", searchName);
-
-    }
-
-
-    /*
-    ----------------------------------------
-    STORE TOKENS
-    ----------------------------------------
-    */
-
-    await pool.execute(
-      `
-      INSERT INTO excel_connections
-      (
-        user_email,
-        access_token,
-        refresh_token,
-        expires_in,
-        scope,
-        updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, NOW())
-      ON DUPLICATE KEY UPDATE
-        access_token = VALUES(access_token),
-        refresh_token = VALUES(refresh_token),
-        expires_in = VALUES(expires_in),
-        scope = VALUES(scope),
-        updated_at = NOW()
-      `,
-      [
-        excelUser,
-        t.access_token,
-        t.refresh_token,
-        t.expires_in || null,
-        t.scope || null
-      ]
-    );
-
-
-    /*
-    ----------------------------------------
-    RESPONSE
-    ----------------------------------------
-    */
-
-    res.json({
-    message: "Excel connected successfully",
-    excelUser: user.userPrincipalName,
-    excelFileId: process.env.EXCEL_FILE_ID
     });
 
+    const signedInUser = String(
+      userResponse.data.mail ||
+      userResponse.data.userPrincipalName ||
+      ""
+    ).trim().toLowerCase();
+
+    if (!signedInUser) {
+      return res.redirect(`${getFrontendUrl()}/?excel_error=unable_to_resolve_user`);
+    }
+
+    // Make sure signed-in Microsoft user matches intended excelUser
+    if (signedInUser !== pending.excelUser) {
+      return res.redirect(
+        `${getFrontendUrl()}/?excel_error=user_mismatch&expected=${encodeURIComponent(pending.excelUser)}&actual=${encodeURIComponent(signedInUser)}`
+      );
+    }
+
+    // Save tokens
+    await saveExcelTokens(signedInUser, tokenData);
+
+    // Validate file access
+    const fileResponse = await axios.get(
+      `https://graph.microsoft.com/v1.0/me/drive/items/${pending.fileId}`,
+      {
+        headers: {
+          Authorization: `Bearer ${tokenData.access_token}`
+        }
+      }
+    );
+
+    if (!fileResponse.data?.id) {
+      return res.redirect(`${getFrontendUrl()}/?excel_error=file_not_accessible`);
+    }
+
+    const fileName = fileResponse.data.name || "";
+    if (!fileName.toLowerCase().endsWith(".xlsx")) {
+      return res.redirect(`${getFrontendUrl()}/?excel_error=not_excel_file`);
+    }
+
+    // Save mapping
+    await pool.execute(
+      `
+      INSERT INTO qb_excel_connections
+      (
+        realm_id,
+        excel_user,
+        file_id,
+        file_name,
+        updated_at
+      )
+      VALUES (?, ?, ?, ?, NOW())
+      ON DUPLICATE KEY UPDATE
+        excel_user = VALUES(excel_user),
+        file_id = VALUES(file_id),
+        file_name = VALUES(file_name),
+        updated_at = NOW()
+      `,
+      [pending.realmId, signedInUser, pending.fileId, fileName]
+    );
+
+    // clean up
+    delete req.session.excelOAuthState;
+    delete req.session.pendingExcelConfig;
+
+    return res.redirect(
+      `${getFrontendUrl()}/?realmId=${encodeURIComponent(pending.realmId)}&excelConnected=true&excelUser=${encodeURIComponent(signedInUser)}&fileId=${encodeURIComponent(pending.fileId)}&fileName=${encodeURIComponent(fileName)}`
+    );
   } catch (error) {
-
     const err = error.response?.data || error.message;
+    console.error("Excel OAuth callback error:", err);
 
-    console.error("Excel OAuth error:", err);
-
-    res.status(500).send(`
-      <h2>Microsoft Authorization Failed</h2>
-      <pre>${JSON.stringify(err, null, 2)}</pre>
-    `);
-
+    return res.redirect(
+      `${getFrontendUrl()}/?excel_error=${encodeURIComponent(
+        typeof err === "string" ? err : JSON.stringify(err)
+      )}`
+    );
   }
-
 });
-
 
 module.exports = router;

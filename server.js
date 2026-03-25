@@ -3,12 +3,15 @@
 require("dotenv").config();
 const express = require("express");
 const session = require("express-session");
+const path = require("path");
 
 const qboAuthRoutes = require("./routes/qboAuthRoutes");
 const qboSyncRoutes = require("./routes/qboSyncRoutes");
 const qboWebhookRoutes = require("./routes/qboWebhookRoutes");
 const excelAuthRoutes = require("./routes/excelAuthRoutes");
-const excelTestRoutes = require("./tests/excelTest");
+const configRoutes = require("./routes/configRoutes");
+
+const { runExcelToQbSync } = require("./services/sync/excelToQbPoller");
 
 const app = express();
 
@@ -22,7 +25,7 @@ app.use(express.urlencoded({ extended: true }));
 
 /*
 ----------------------------------------
-SESSION (REQUIRED FOR QBO OAUTH STATE)
+SESSION
 ----------------------------------------
 */
 app.use(
@@ -31,30 +34,48 @@ app.use(
     resave: false,
     saveUninitialized: true,
     cookie: {
-      secure: false // true only if using HTTPS
+      secure: false
     }
   })
 );
 
 /*
 ----------------------------------------
-ROOT
+🔥 SERVE FRONTEND FIRST
 ----------------------------------------
 */
-app.get("/", (req, res) => {
-  res.send("CMX Intuit Webhook Service Running");
-});
+app.use(express.static("public"));
+app.use("/assets", express.static(path.join(__dirname, "assets")));
 
 /*
 ----------------------------------------
-ROUTES
+API ROUTES
 ----------------------------------------
 */
 app.use("/auth", qboAuthRoutes);
 app.use("/auth", excelAuthRoutes);
 app.use("/sync", qboSyncRoutes);
 app.use("/", qboWebhookRoutes);
-app.use("/test", excelTestRoutes);
+app.use("/config", configRoutes);
+
+/*
+----------------------------------------
+OPTIONAL HEALTH CHECK
+----------------------------------------
+*/
+app.get("/api", (req, res) => {
+  res.send("CMX Intuit Webhook Service Running");
+});
+
+/*
+----------------------------------------
+🔥 POLLER
+----------------------------------------
+*/
+setInterval(runExcelToQbSync, 60000);
+
+// optional: run immediately on startup
+runExcelToQbSync();
 
 /*
 ----------------------------------------

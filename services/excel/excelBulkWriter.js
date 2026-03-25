@@ -1,20 +1,17 @@
-//services/excel/excelBulkWriter.js
+// services/excel/excelBulkWriter.js
 
 const axios = require("axios");
 
 /*
 --------------------------------------------------
 CREATE WORKBOOK SESSION
-Required for stable Excel operations
 --------------------------------------------------
 */
 async function createSession(graphToken, excelUser, fileId) {
 
   const res = await axios.post(
     `https://graph.microsoft.com/v1.0/users/${excelUser}/drive/items/${fileId}/workbook/createSession`,
-    {
-      persistChanges: true
-    },
+    { persistChanges: true },
     {
       headers: {
         Authorization: `Bearer ${graphToken}`,
@@ -48,7 +45,46 @@ async function getRows(graphToken, excelUser, fileId, tableName, sessionId) {
 
 /*
 --------------------------------------------------
-CLEAR TABLE (correct Graph method)
+UPDATE SINGLE ROW (🔥 FIXED)
+--------------------------------------------------
+*/
+async function updateRowByIndex(
+  graphToken,
+  excelUser,
+  fileId,
+  tableName,
+  index,
+  values,
+  sessionId
+) {
+
+  try {
+
+    await axios.patch(
+      `https://graph.microsoft.com/v1.0/users/${excelUser}/drive/items/${fileId}/workbook/tables/${tableName}/rows/itemAt(index=${index})`,
+      {
+        values: [values]
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${graphToken}`,
+          "workbook-session-id": sessionId,
+          "Content-Type": "application/json"
+        }
+      }
+    );
+
+  } catch (err) {
+
+    console.error("❌ Excel row update failed:", err.response?.data || err.message);
+    throw err;
+
+  }
+}
+
+/*
+--------------------------------------------------
+CLEAR TABLE
 --------------------------------------------------
 */
 async function clearTable(graphToken, excelUser, fileId, tableName, sessionId) {
@@ -70,15 +106,15 @@ async function clearTable(graphToken, excelUser, fileId, tableName, sessionId) {
 
   for (const row of rows.reverse()) {
 
-  await axios.delete(
-    `https://graph.microsoft.com/v1.0/users/${excelUser}/drive/items/${fileId}/workbook/tables/${tableName}/rows/itemAt(index=${row.index})`,
-    {
-      headers: {
-        Authorization: `Bearer ${graphToken}`,
-        "workbook-session-id": sessionId
+    await axios.delete(
+      `https://graph.microsoft.com/v1.0/users/${excelUser}/drive/items/${fileId}/workbook/tables/${tableName}/rows/itemAt(index=${row.index})`,
+      {
+        headers: {
+          Authorization: `Bearer ${graphToken}`,
+          "workbook-session-id": sessionId
+        }
       }
-    }
-  );
+    );
 
   }
 
@@ -87,7 +123,7 @@ async function clearTable(graphToken, excelUser, fileId, tableName, sessionId) {
 
 /*
 --------------------------------------------------
-WRITE ROWS
+WRITE ROWS (BATCH)
 --------------------------------------------------
 */
 async function writeRows(graphToken, excelUser, fileId, tableName, rows, sessionId) {
@@ -107,9 +143,7 @@ async function writeRows(graphToken, excelUser, fileId, tableName, rows, session
 
     await axios.post(
       `https://graph.microsoft.com/v1.0/users/${excelUser}/drive/items/${fileId}/workbook/tables/${tableName}/rows/add`,
-      {
-        values: batch
-      },
+      { values: batch },
       {
         headers: {
           Authorization: `Bearer ${graphToken}`,
@@ -124,7 +158,6 @@ async function writeRows(graphToken, excelUser, fileId, tableName, rows, session
     );
 
   }
-
 }
 
 /*
@@ -152,9 +185,16 @@ async function replaceTableRows(graphToken, excelUser, fileId, tableName, rows) 
     rows,
     sessionId
   );
-
 }
 
+/*
+--------------------------------------------------
+EXPORTS
+--------------------------------------------------
+*/
 module.exports = {
-  replaceTableRows
+  replaceTableRows,
+  getRows,
+  createSession,
+  updateRowByIndex // 🔥 NOW PROPERLY IMPLEMENTED
 };

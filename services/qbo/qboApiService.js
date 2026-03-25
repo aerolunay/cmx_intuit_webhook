@@ -7,7 +7,6 @@ const { refreshAccessToken } = require("../../utils/tokenService");
 /*
 ---------------------------------------------------------
 GET VALID ACCESS TOKEN
-Handles automatic refresh if expired
 ---------------------------------------------------------
 */
 async function getValidAccessToken(realmId) {
@@ -30,7 +29,7 @@ async function getValidAccessToken(realmId) {
 
   if (minutesSinceRefresh > 55) {
 
-    console.log("Refreshing QuickBooks access token...");
+    console.log("🔄 Refreshing QuickBooks access token...");
 
     const newAccessToken = await refreshAccessToken(
       realmId,
@@ -45,28 +44,83 @@ async function getValidAccessToken(realmId) {
 
 /*
 ---------------------------------------------------------
-GENERIC QBO QUERY FUNCTION
+GENERIC REQUEST WRAPPER (handles QB errors)
+---------------------------------------------------------
+*/
+async function qboRequest({ realmId, method = "GET", url, params, data }) {
+
+  const accessToken = await getValidAccessToken(realmId);
+
+  try {
+
+    const res = await axios({
+      method,
+      url,
+      params,
+      data,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+        "Content-Type": "application/json"
+      }
+    });
+
+    return res.data;
+
+  } catch (err) {
+
+    const qbError = err.response?.data;
+
+    console.error("❌ QBO API Error:", JSON.stringify(qbError, null, 2));
+
+    throw new Error(
+      qbError?.Fault?.Error?.[0]?.Message ||
+      qbError?.Fault?.Error?.[0]?.Detail ||
+      err.message
+    );
+
+  }
+}
+
+/*
+---------------------------------------------------------
+GENERIC QUERY
 ---------------------------------------------------------
 */
 async function queryQuickBooks(realmId, query) {
 
-  const accessToken = await getValidAccessToken(realmId);
-
-  const response = await axios.get(
-    `${process.env.QBO_API_BASE}/v3/company/${realmId}/query`,
-    {
-      params: {
-        query,
-        minorversion: 75
-      },
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json"
-      }
+  const data = await qboRequest({
+    realmId,
+    url: `${process.env.QBO_API_BASE}/v3/company/${realmId}/query`,
+    params: {
+      query,
+      minorversion: 75
     }
-  );
+  });
 
-  return response.data;
+  return data?.QueryResponse || {};
+}
+
+/*
+---------------------------------------------------------
+GENERIC GET ENTITY BY ID (🔥 REQUIRED FOR SyncToken)
+---------------------------------------------------------
+*/
+/*
+---------------------------------------------------------
+GENERIC GET ENTITY BY ID (🔥 FIXED)
+---------------------------------------------------------
+*/
+async function getEntityById(realmId, entity, id) {
+
+  const entityLower = entity.toLowerCase();
+
+  const data = await qboRequest({
+    realmId,
+    url: `${process.env.QBO_API_BASE}/v3/company/${realmId}/${entityLower}/${id}?minorversion=75`
+  });
+
+  return data?.[entity];
 }
 
 /*
@@ -78,7 +132,7 @@ async function getCustomers(realmId) {
 
   const data = await queryQuickBooks(
     realmId,
-    "SELECT Id, DisplayName, PrimaryEmailAddr, PrimaryPhone, Balance FROM Customer"
+    "SELECT Id, DisplayName, CompanyName, PrimaryEmailAddr, PrimaryPhone, Balance FROM Customer"
   );
 
   return data.Customer || [];
@@ -93,7 +147,7 @@ async function getInvoices(realmId) {
 
   const data = await queryQuickBooks(
     realmId,
-    "SELECT Id, DocNumber, CustomerRef, TxnDate, TotalAmt, Balance FROM Invoice"
+    "SELECT Id, DocNumber, CustomerRef, TxnDate, TotalAmt, Balance, SyncToken FROM Invoice"
   );
 
   return data.Invoice || [];
@@ -108,7 +162,7 @@ async function getBills(realmId) {
 
   const data = await queryQuickBooks(
     realmId,
-    "SELECT Id, VendorRef, TxnDate, DueDate, TotalAmt, Balance FROM Bill"
+    "SELECT Id, VendorRef, TxnDate, DueDate, TotalAmt, Balance, SyncToken FROM Bill"
   );
 
   return data.Bill || [];
@@ -123,32 +177,10 @@ async function getAccounts(realmId) {
 
   const data = await queryQuickBooks(
     realmId,
-    "SELECT Id, Name, AccountType, AccountSubType, Classification, Active FROM Account"
+    "SELECT Id, Name, AccountType, AccountSubType, Classification, Active, SyncToken FROM Account"
   );
 
   return data.Account || [];
-}
-
-/*
----------------------------------------------------------
-GET SINGLE INVOICE
----------------------------------------------------------
-*/
-async function getInvoiceById(realmId, invoiceId) {
-
-  const accessToken = await getValidAccessToken(realmId);
-
-  const response = await axios.get(
-    `${process.env.QBO_API_BASE}/v3/company/${realmId}/invoice/${invoiceId}`,
-    {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json"
-      }
-    }
-  );
-
-  return response.data.Invoice;
 }
 
 /*
@@ -157,10 +189,12 @@ EXPORTS
 ---------------------------------------------------------
 */
 module.exports = {
+  getValidAccessToken,
   queryQuickBooks,
+  getEntityById, // 🔥 critical for updates
+
   getCustomers,
   getInvoices,
   getBills,
-  getAccounts,
-  getInvoiceById
+  getAccounts
 };

@@ -8,6 +8,7 @@ module.exports = {
       SELECT
         Id,
         DisplayName,
+        CompanyName,
         PrimaryEmailAddr,
         PrimaryPhone,
         Balance
@@ -18,9 +19,11 @@ module.exports = {
     map: (c) => [
       c.Id,
       c.DisplayName || "",
+      c.CompanyName || "",
       c.PrimaryEmailAddr?.Address || "",
       c.PrimaryPhone?.FreeFormNumber || "",
       c.Balance || 0,
+
       "SYNCED",
       "QB",
       new Date().toISOString()
