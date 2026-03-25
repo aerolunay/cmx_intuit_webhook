@@ -64,7 +64,7 @@ router.post("/save-config", async (req, res) => {
       });
     }
 
-    // 4) Save mapping
+    // 4) Save mapping + ACTIVATE
     await pool.execute(
       `
       INSERT INTO qb_excel_connections
@@ -73,13 +73,15 @@ router.post("/save-config", async (req, res) => {
         excel_user,
         file_id,
         file_name,
+        is_active,
         updated_at
       )
-      VALUES (?, ?, ?, ?, NOW())
+      VALUES (?, ?, ?, ?, 1, NOW())
       ON DUPLICATE KEY UPDATE
         excel_user = VALUES(excel_user),
         file_id = VALUES(file_id),
         file_name = VALUES(file_name),
+        is_active = 1,
         updated_at = NOW()
       `,
       [realmId, excelUser, validation.fileId, validation.fileName]

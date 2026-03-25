@@ -1,5 +1,3 @@
-// services/qbo/qboApiService.js
-
 const axios = require("axios");
 const pool = require("../../config/db");
 const { refreshAccessToken } = require("../../utils/tokenService");
@@ -44,12 +42,15 @@ async function getValidAccessToken(realmId) {
 
 /*
 ---------------------------------------------------------
-GENERIC REQUEST WRAPPER (handles QB errors)
+GENERIC REQUEST WRAPPER (🔥 FINAL HARDENED)
 ---------------------------------------------------------
 */
-async function qboRequest({ realmId, method = "GET", url, params, data }) {
+async function qboRequest(
+  { realmId, method = "GET", url, params, data },
+  retry = true
+) {
 
-  const accessToken = await getValidAccessToken(realmId);
+  let accessToken = await getValidAccessToken(realmId);
 
   try {
 
@@ -58,6 +59,7 @@ async function qboRequest({ realmId, method = "GET", url, params, data }) {
       url,
       params,
       data,
+      timeout: 15000,
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
@@ -70,15 +72,68 @@ async function qboRequest({ realmId, method = "GET", url, params, data }) {
   } catch (err) {
 
     const qbError = err.response?.data;
+    const status = err.response?.status;
+
+    const errorMessage =
+      qbError?.Fault?.Error?.[0]?.Message ||
+      qbError?.Fault?.Error?.[0]?.Detail ||
+      err.message;
+
+    // 🔥 TOKEN EXPIRED
+    if (status === 401 && retry) {
+
+      console.log("🔄 Token expired → refreshing...");
+
+      const [rows] = await pool.execute(
+        "SELECT refresh_token FROM qbo_connections WHERE realm_id = ? LIMIT 1",
+        [realmId]
+      );
+
+      const newToken = await refreshAccessToken(
+        realmId,
+        rows[0].refresh_token
+      );
+
+      try {
+        const retryRes = await axios({
+          method,
+          url,
+          params,
+          data,
+          timeout: 15000,
+          headers: {
+            Authorization: `Bearer ${newToken}`,
+            Accept: "application/json",
+            "Content-Type": "application/json"
+          }
+        });
+
+        return retryRes.data;
+
+      } catch (retryErr) {
+        console.error("❌ Retry failed after token refresh");
+        throw retryErr;
+      }
+    }
+
+    // 🔥 RATE LIMIT
+    if (status === 429 && retry) {
+
+      console.log("⏳ Rate limited → retrying...");
+
+      await new Promise(res => setTimeout(res, 1000));
+
+      return qboRequest(
+        { realmId, method, url, params, data },
+        false
+      );
+    }
 
     console.error("❌ QBO API Error:", JSON.stringify(qbError, null, 2));
 
-    throw new Error(
-      qbError?.Fault?.Error?.[0]?.Message ||
-      qbError?.Fault?.Error?.[0]?.Detail ||
-      err.message
-    );
-
+    const error = new Error(errorMessage);
+    error.code = "QBO_REQUEST_FAILED";
+    throw error;
   }
 }
 
@@ -103,24 +158,37 @@ async function queryQuickBooks(realmId, query) {
 
 /*
 ---------------------------------------------------------
-GENERIC GET ENTITY BY ID (🔥 REQUIRED FOR SyncToken)
----------------------------------------------------------
-*/
-/*
----------------------------------------------------------
-GENERIC GET ENTITY BY ID (🔥 FIXED)
+GENERIC GET ENTITY BY ID
 ---------------------------------------------------------
 */
 async function getEntityById(realmId, entity, id) {
 
-  const entityLower = entity.toLowerCase();
+  try {
 
-  const data = await qboRequest({
-    realmId,
-    url: `${process.env.QBO_API_BASE}/v3/company/${realmId}/${entityLower}/${id}?minorversion=75`
-  });
+    const entityLower = entity.toLowerCase();
 
-  return data?.[entity];
+    const data = await qboRequest({
+      realmId,
+      url: `${process.env.QBO_API_BASE}/v3/company/${realmId}/${entityLower}/${id}?minorversion=75`
+    });
+
+    if (data?.[entity]) {
+      return data[entity];
+    }
+
+    if (data?.QueryResponse?.[entity]?.length) {
+      return data.QueryResponse[entity][0];
+    }
+
+    const err = new Error(`${entity} not found (ID: ${id})`);
+    err.code = "QBO_ENTITY_NOT_FOUND";
+    throw err;
+
+  } catch (err) {
+
+    console.error(`❌ GET ${entity} ERROR:`, err.message);
+    throw err;
+  }
 }
 
 /*
@@ -132,7 +200,7 @@ async function getCustomers(realmId) {
 
   const data = await queryQuickBooks(
     realmId,
-    "SELECT Id, DisplayName, CompanyName, PrimaryEmailAddr, PrimaryPhone, Balance FROM Customer"
+    "SELECT Id, DisplayName, CompanyName, PrimaryEmailAddr, PrimaryPhone, Balance, SyncToken FROM Customer"
   );
 
   return data.Customer || [];
@@ -191,7 +259,7 @@ EXPORTS
 module.exports = {
   getValidAccessToken,
   queryQuickBooks,
-  getEntityById, // 🔥 critical for updates
+  getEntityById,
 
   getCustomers,
   getInvoices,
