@@ -31,10 +31,19 @@ HASH
 function buildHash(obj) {
   return generateHash([
     obj.Name || "",
-    obj.Type || "",
-    obj.IncomeAccount || "",
-    obj.UnitPrice || ""
+    obj.IncomeAccount || ""
   ]);
+}
+
+/*
+========================================
+SAFE DATE
+========================================
+*/
+function toMillis(value) {
+  if (!value) return null;
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 /*
@@ -76,13 +85,16 @@ TO EXCEL ROW
 ========================================
 */
 function toRow(obj) {
-  return [
+  const row = [
     String(obj.ID || ""),
     obj.Name || "",
     obj.IncomeAccount || "",
     buildHash(obj),
     obj.QbModifiedAt || obj.qb_modified_at || ""
   ];
+
+  while (row.length < COLUMNS.length) row.push("");
+  return row.slice(0, COLUMNS.length);
 }
 
 /*
@@ -149,7 +161,7 @@ async function syncItems({ realmId }) {
 
   /*
   ========================================
-  LOAD DATA
+  STEP 1: LOAD DATA
   ========================================
   */
   const qboRes = await queryQuickBooks(
@@ -162,22 +174,19 @@ async function syncItems({ realmId }) {
   const excelRows = await getTableRowsNormalized(realmId, TABLE);
   const excel = excelRows.map(mapExcel);
 
-  const qboMap = new Map(qbo.map(x => [String(x.ID), x]));
-  const excelMap = new Map(excel.filter(x => x.ID).map(x => [String(x.ID), x]));
+  const excelMap = new Map(
+    excel.filter(x => x.ID).map(x => [String(x.ID), x])
+  );
 
   /*
   ========================================
-  QBO → EXCEL
+  STEP 2: QBO → EXCEL (MISSING)
   ========================================
   */
   const toInsert = [];
-  const excelHashes = new Set(excel.map(e => buildHash(e)));
 
   for (const q of qbo) {
-    const existsById = excelMap.has(String(q.ID));
-    const existsByHash = excelHashes.has(buildHash(q));
-
-    if (!existsById && !existsByHash) {
+    if (!excelMap.has(String(q.ID))) {
       toInsert.push(toRow(q));
     }
   }
@@ -189,10 +198,13 @@ async function syncItems({ realmId }) {
 
   /*
   ========================================
-  EXCEL → QBO (new)
+  STEP 3: EXCEL → QBO (NEW)
   ========================================
   */
-  const excelAfterInsert = (await getTableRowsNormalized(realmId, TABLE)).map(mapExcel);
+  const excelAfterInsert = (await getTableRowsNormalized(
+    realmId,
+    TABLE
+  )).map(mapExcel);
 
   for (const e of excelAfterInsert) {
     if (!e.ID && e.Name) {
@@ -217,25 +229,32 @@ async function syncItems({ realmId }) {
 
   /*
   ========================================
-  REFRESH
+  STEP 4: REFRESH
   ========================================
   */
-  const freshQbo = (await queryQuickBooks(
+  const freshQboRes = await queryQuickBooks(
     realmId,
     "SELECT * FROM Item MAXRESULTS 1000"
-  )).Item.map(mapQbo);
+  );
+
+  const freshQbo = (freshQboRes.Item || []).map(mapQbo);
 
   const freshExcel = (await getTableRowsNormalized(
     realmId,
     TABLE
   )).map(mapExcel);
 
-  const freshQboMap = new Map(freshQbo.map(x => [String(x.ID), x]));
-  const freshExcelMap = new Map(freshExcel.filter(x => x.ID).map(x => [String(x.ID), x]));
+  const freshQboMap = new Map(
+    freshQbo.map(x => [String(x.ID), x])
+  );
+
+  const freshExcelMap = new Map(
+    freshExcel.filter(x => x.ID).map(x => [String(x.ID), x])
+  );
 
   /*
   ========================================
-  CONFLICT RESOLUTION
+  STEP 5: CONFLICT RESOLUTION
   ========================================
   */
   for (const [id, q] of freshQboMap.entries()) {
@@ -247,22 +266,17 @@ async function syncItems({ realmId }) {
 
     if (qHash === eHash) continue;
 
-    const qTime = new Date(q.QbModifiedAt).getTime();
-    const eTime = e.qb_modified_at
-      ? new Date(e.qb_modified_at).getTime()
-      : 0;
+    const qTime = toMillis(q.QbModifiedAt) ?? 0;
+    const eTime = toMillis(e.qb_modified_at);
 
-    if (qTime > eTime) {
-      await updateRowByIndex(
-        realmId,
-        TABLE,
-        e.rowIndex,
-        toRow(q)
-      );
+    /*
+    ========================================
+    CASE 1: Excel missing timestamp → push
+    ========================================
+    */
+    if (!eTime) {
+      console.log("🆕 Excel missing timestamp → push Item:", id);
 
-      console.log("⬇️ QBO won (Item):", id);
-
-    } else {
       const updated = await updateEntity(
         realmId,
         "Item",
@@ -278,8 +292,68 @@ async function syncItems({ realmId }) {
         toRow(mapped)
       );
 
-      console.log("⬆️ Excel won (Item):", id);
+      continue;
     }
+
+    /*
+    ========================================
+    CASE 2: QB wins
+    ========================================
+    */
+    if (qTime > eTime) {
+      console.log("⬇️ QBO won (Item):", id);
+
+      await updateRowByIndex(
+        realmId,
+        TABLE,
+        e.rowIndex,
+        toRow(q)
+      );
+
+      continue;
+    }
+
+    /*
+    ========================================
+    CASE 3: Excel wins (tolerant)
+    ========================================
+    */
+    const diff = Math.abs(qTime - eTime);
+
+    if (diff < 1000 && qHash !== eHash) {
+      console.log("⬆️ Excel won (Item):", id);
+
+      const updated = await updateEntity(
+        realmId,
+        "Item",
+        updatePayload(e, q.SyncToken, defaultAccountId)
+      );
+
+      const mapped = mapQbo(updated);
+
+      await updateRowByIndex(
+        realmId,
+        TABLE,
+        e.rowIndex,
+        toRow(mapped)
+      );
+
+      continue;
+    }
+
+    /*
+    ========================================
+    FALLBACK → QB wins
+    ========================================
+    */
+    console.log("⚠️ Fallback QB won (Item):", id);
+
+    await updateRowByIndex(
+      realmId,
+      TABLE,
+      e.rowIndex,
+      toRow(q)
+    );
   }
 
   console.log("✅ Items sync done");

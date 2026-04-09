@@ -92,11 +92,7 @@ function toRow(obj) {
     obj.QbModifiedAt || obj.qb_modified_at || ""
   ];
 
-  // 🔥 SAFETY: enforce exact column count
-  while (row.length < COLUMNS.length) {
-    row.push("");
-  }
-
+  while (row.length < COLUMNS.length) row.push("");
   return row.slice(0, COLUMNS.length);
 }
 
@@ -106,15 +102,12 @@ CREATE PAYLOAD
 ========================================
 */
 function createPayload(e) {
-  const payload = {
-    DisplayName: e.DisplayName
+  return {
+    DisplayName: e.DisplayName,
+    ...(e.CompanyName && { CompanyName: e.CompanyName }),
+    ...(e.Email && { PrimaryEmailAddr: { Address: e.Email } }),
+    ...(e.Phone && { PrimaryPhone: { FreeFormNumber: e.Phone } })
   };
-
-  if (e.CompanyName) payload.CompanyName = e.CompanyName;
-  if (e.Email) payload.PrimaryEmailAddr = { Address: e.Email };
-  if (e.Phone) payload.PrimaryPhone = { FreeFormNumber: e.Phone };
-
-  return payload;
 }
 
 /*
@@ -123,18 +116,15 @@ UPDATE PAYLOAD
 ========================================
 */
 function updatePayload(e, syncToken) {
-  const payload = {
+  return {
     Id: e.ID,
     SyncToken: syncToken,
     sparse: true,
-    DisplayName: e.DisplayName
+    DisplayName: e.DisplayName,
+    ...(e.CompanyName && { CompanyName: e.CompanyName }),
+    ...(e.Email && { PrimaryEmailAddr: { Address: e.Email } }),
+    ...(e.Phone && { PrimaryPhone: { FreeFormNumber: e.Phone } })
   };
-
-  if (e.CompanyName) payload.CompanyName = e.CompanyName;
-  if (e.Email) payload.PrimaryEmailAddr = { Address: e.Email };
-  if (e.Phone) payload.PrimaryPhone = { FreeFormNumber: e.Phone };
-
-  return payload;
 }
 
 /*
@@ -149,7 +139,7 @@ async function syncCustomers({ realmId }) {
 
   /*
   ========================================
-  STEP 1: LOAD DATA
+  LOAD DATA
   ========================================
   */
   const qboRes = await queryQuickBooks(
@@ -162,22 +152,18 @@ async function syncCustomers({ realmId }) {
   const excelRows = await getTableRowsNormalized(realmId, TABLE);
   const excel = excelRows.map(mapExcel);
 
-  const qboMap = new Map(qbo.map(x => [String(x.ID), x]));
-  const excelMap = new Map(excel.filter(x => x.ID).map(x => [String(x.ID), x]));
+  const qboMap = new Map(qbo.map(x => [x.ID, x]));
+  const excelMap = new Map(excel.filter(x => x.ID).map(x => [x.ID, x]));
 
   /*
   ========================================
-  STEP 2: QBO → EXCEL (missing)
+  QBO → EXCEL (MISSING RECORDS)
   ========================================
   */
   const toInsert = [];
-  const excelHashes = new Set(excel.map(e => buildHash(e)));
 
   for (const q of qbo) {
-    const existsById = excelMap.has(String(q.ID));
-    const existsByHash = excelHashes.has(buildHash(q));
-
-    if (!existsById && !existsByHash) {
+    if (!excelMap.has(q.ID)) {
       toInsert.push(toRow(q));
     }
   }
@@ -189,7 +175,7 @@ async function syncCustomers({ realmId }) {
 
   /*
   ========================================
-  STEP 3: EXCEL → QBO (new)
+  EXCEL → QBO (NEW RECORDS)
   ========================================
   */
   const excelAfterInsert = (await getTableRowsNormalized(realmId, TABLE)).map(mapExcel);
@@ -217,7 +203,7 @@ async function syncCustomers({ realmId }) {
 
   /*
   ========================================
-  STEP 4: REFRESH DATA
+  REFRESH DATA
   ========================================
   */
   const freshQbo = (await queryQuickBooks(
@@ -230,12 +216,12 @@ async function syncCustomers({ realmId }) {
     TABLE
   )).map(mapExcel);
 
-  const freshQboMap = new Map(freshQbo.map(x => [String(x.ID), x]));
-  const freshExcelMap = new Map(freshExcel.filter(x => x.ID).map(x => [String(x.ID), x]));
+  const freshQboMap = new Map(freshQbo.map(x => [x.ID, x]));
+  const freshExcelMap = new Map(freshExcel.filter(x => x.ID).map(x => [x.ID, x]));
 
   /*
   ========================================
-  STEP 5: CONFLICT RESOLUTION
+  CONFLICT RESOLUTION (FINAL FIX)
   ========================================
   */
   for (const [id, q] of freshQboMap.entries()) {
@@ -248,21 +234,16 @@ async function syncCustomers({ realmId }) {
     if (qHash === eHash) continue;
 
     const qTime = q.QbModifiedAt ? new Date(q.QbModifiedAt).getTime() : 0;
-    const eTime = e.qb_modified_at
-      ? new Date(e.qb_modified_at).getTime()
-      : 0;
+    const eTime = e.qb_modified_at ? new Date(e.qb_modified_at).getTime() : null;
 
-    if (qTime > eTime) {
-      await updateRowByIndex(
-        realmId,
-        TABLE,
-        e.rowIndex,
-        toRow(q)
-      );
+    /*
+    ========================================
+    NEW OR BLANK EXCEL → PUSH
+    ========================================
+    */
+    if (!eTime) {
+      console.log("🆕 Excel missing timestamp → push:", id);
 
-      console.log("⬇️ QBO won:", id);
-
-    } else {
       const updated = await updateEntity(
         realmId,
         "Customer",
@@ -278,7 +259,51 @@ async function syncCustomers({ realmId }) {
         toRow(mapped)
       );
 
+      continue;
+    }
+
+    /*
+    ========================================
+    QB NEWER → QB WINS
+    ========================================
+    */
+    if (qTime > eTime) {
+      console.log("⬇️ QB won:", id);
+
+      await updateRowByIndex(
+        realmId,
+        TABLE,
+        e.rowIndex,
+        toRow(q)
+      );
+
+      continue;
+    }
+
+    /*
+    ========================================
+    EXCEL UPDATED → EXCEL WINS
+    ========================================
+    */
+    if (qTime === eTime && qHash !== eHash) {
       console.log("⬆️ Excel won:", id);
+
+      const updated = await updateEntity(
+        realmId,
+        "Customer",
+        updatePayload(e, q.SyncToken)
+      );
+
+      const mapped = mapQbo(updated);
+
+      await updateRowByIndex(
+        realmId,
+        TABLE,
+        e.rowIndex,
+        toRow(mapped)
+      );
+
+      continue;
     }
   }
 

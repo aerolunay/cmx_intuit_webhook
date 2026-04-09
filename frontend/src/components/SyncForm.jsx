@@ -119,7 +119,7 @@ export default function SyncForm({ realmId }) {
     });
 
     // 🔥 MUST HIT BACKEND
-    window.location.href = `http://localhost:5015/auth/excel?${params.toString()}`;
+    window.location.href = `${process.env.APP_BASE_URL}/auth/excel?${params.toString()}`;
   };
 
   /*
