@@ -59,6 +59,7 @@ app.use("/api/saas/sync", syncRoutes);
 app.use("/api/saas/onboarding", onboardingRoutes);
 app.use("/api/saas/progress", progressRoutes);
 app.use("/api/saas/sync-start", syncStartRoutes);
+app.use("/api/auth/email", require("./routes/auth/emailAuthRoutes"));
 
 /*
 ========================================
