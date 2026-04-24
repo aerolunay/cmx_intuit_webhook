@@ -35,6 +35,17 @@ function buildHash(obj) {
 
 /*
 ========================================
+SAFE DATE (for future use)
+========================================
+*/
+function toMillis(val) {
+  if (!val) return null;
+  const ms = new Date(val).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/*
+========================================
 MAP QBO → FLAT
 ========================================
 */
@@ -73,7 +84,7 @@ TO EXCEL ROW
 ========================================
 */
 function toRow(obj) {
-  return [
+  const row = [
     String(obj.ID || ""),
     obj.Name || "",
     obj.AccountType || "",
@@ -81,11 +92,14 @@ function toRow(obj) {
     buildHash(obj),
     obj.QbModifiedAt || obj.qb_modified_at || ""
   ];
+
+  while (row.length < COLUMNS.length) row.push("");
+  return row.slice(0, COLUMNS.length);
 }
 
 /*
 ========================================
-SYNC ACCOUNTS (READ ONLY)
+SYNC ACCOUNTS (READ-ONLY, QBO → EXCEL)
 ========================================
 */
 async function syncAccounts({ realmId }) {
@@ -95,7 +109,7 @@ async function syncAccounts({ realmId }) {
 
   /*
   ========================================
-  LOAD DATA
+  STEP 1: LOAD DATA
   ========================================
   */
   const qboRes = await queryQuickBooks(
@@ -108,21 +122,19 @@ async function syncAccounts({ realmId }) {
   const excelRows = await getTableRowsNormalized(realmId, TABLE);
   const excel = excelRows.map(mapExcel);
 
-  const excelMap = new Map(excel.filter(x => x.ID).map(x => [String(x.ID), x]));
+  const excelMap = new Map(
+    excel.filter(x => x.ID).map(x => [String(x.ID), x])
+  );
 
   /*
   ========================================
-  INSERT NEW
+  STEP 2: INSERT NEW (ID-based only)
   ========================================
   */
   const toInsert = [];
-  const excelHashes = new Set(excel.map(e => buildHash(e)));
 
   for (const q of qbo) {
-    const existsById = excelMap.has(String(q.ID));
-    const existsByHash = excelHashes.has(buildHash(q));
-
-    if (!existsById && !existsByHash) {
+    if (!excelMap.has(String(q.ID))) {
       toInsert.push(toRow(q));
     }
   }
@@ -134,11 +146,25 @@ async function syncAccounts({ realmId }) {
 
   /*
   ========================================
-  UPDATE EXISTING (QBO always wins)
+  STEP 3: REFRESH EXCEL (important)
+  ========================================
+  */
+  const refreshedExcel = (await getTableRowsNormalized(
+    realmId,
+    TABLE
+  )).map(mapExcel);
+
+  const refreshedMap = new Map(
+    refreshedExcel.filter(x => x.ID).map(x => [String(x.ID), x])
+  );
+
+  /*
+  ========================================
+  STEP 4: UPDATE EXISTING (QBO ALWAYS WINS)
   ========================================
   */
   for (const q of qbo) {
-    const e = excelMap.get(String(q.ID));
+    const e = refreshedMap.get(String(q.ID));
     if (!e) continue;
 
     const qHash = buildHash(q);

@@ -1,6 +1,7 @@
 const axios = require("axios");
 const qs = require("qs");
 const pool = require("../core/db");
+const guard = require("../connections/connectionGuardService");
 
 /*
 ========================================
@@ -8,7 +9,6 @@ BUILD AUTH URL
 ========================================
 */
 function getQboAuthUrl({ state }) {
-
   const query = qs.stringify({
     client_id: process.env.QBO_CLIENT_ID,
     response_type: "code",
@@ -25,8 +25,7 @@ function getQboAuthUrl({ state }) {
 EXCHANGE CODE → TOKEN
 ========================================
 */
-async function exchangeQboCode(code, realmId) {
-
+async function exchangeQboCode(code) {
   const response = await axios.post(
     process.env.QBO_TOKEN_URL,
     qs.stringify({
@@ -54,13 +53,17 @@ async function exchangeQboCode(code, realmId) {
 SAVE QBO CONNECTION
 ========================================
 */
-async function saveQboConnection({ realmId, tokenData }) {
+async function saveQboConnection({ realmId, tokenData, userId }) {
+
+  // ✅ FIX: move guard here
+  await guard.ensureSingleActiveConnection(userId);
 
   await pool.execute(
     `
     INSERT INTO qbo_connections
     (
       realm_id,
+      user_id,
       access_token,
       refresh_token,
       token_type,
@@ -70,20 +73,21 @@ async function saveQboConnection({ realmId, tokenData }) {
       created_at,
       updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
     ON DUPLICATE KEY UPDATE
       access_token = VALUES(access_token),
       refresh_token = VALUES(refresh_token),
       updated_at = NOW()
     `,
     [
-    realmId,
-    tokenData.access_token || null,
-    tokenData.refresh_token || null,
-    tokenData.token_type || null,
-    tokenData.expires_in || null,
-    tokenData.refresh_token_expires_in || null,
-    tokenData.scope || null
+      realmId,
+      userId,
+      tokenData.access_token || null,
+      tokenData.refresh_token || null,
+      tokenData.token_type || null,
+      tokenData.expires_in || null,
+      tokenData.refresh_token_expires_in || null,
+      tokenData.scope || null
     ]
   );
 }
@@ -93,17 +97,22 @@ async function saveQboConnection({ realmId, tokenData }) {
 MAIN CALLBACK HANDLER
 ========================================
 */
-async function handleQboCallback({ code, realmId }) {
+async function handleQboCallback({ code, realmId, userId }) {
 
   if (!realmId) {
     throw new Error("Missing realmId from QuickBooks callback");
   }
 
-  const tokenData = await exchangeQboCode(code, realmId);
+  if (!userId) {
+    throw new Error("Missing userId (auth required)");
+  }
+
+  const tokenData = await exchangeQboCode(code);
 
   await saveQboConnection({
     realmId,
-    tokenData
+    tokenData,
+    userId
   });
 
   return {

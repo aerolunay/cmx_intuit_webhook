@@ -27,7 +27,7 @@ const COLUMNS = [
 
 /*
 ========================================
-HASH
+HASH (ROW LEVEL)
 ========================================
 */
 function buildHash(obj) {
@@ -37,6 +37,17 @@ function buildHash(obj) {
     obj.Account || "",
     obj.Amount || ""
   ]);
+}
+
+/*
+========================================
+SAFE DATE
+========================================
+*/
+function toMillis(val) {
+  if (!val) return null;
+  const ms = new Date(val).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 /*
@@ -101,7 +112,7 @@ TO ROW
 ========================================
 */
 function toRow(obj) {
-  return [
+  const row = [
     obj.BillNo || "",
     String(obj.ID || ""),
     obj.Vendor || "",
@@ -110,11 +121,14 @@ function toRow(obj) {
     buildHash(obj),
     obj.QbModifiedAt || obj.qb_modified_at || ""
   ];
+
+  while (row.length < COLUMNS.length) row.push("");
+  return row.slice(0, COLUMNS.length);
 }
 
 /*
 ========================================
-GROUP
+GROUP BY BILLNO
 ========================================
 */
 function groupBills(rows) {
@@ -125,6 +139,17 @@ function groupBills(rows) {
     map[r.BillNo].push(r);
   }
   return map;
+}
+
+/*
+========================================
+SIGNATURE (FOR LINE COMPARISON)
+========================================
+*/
+function buildSignature(rows) {
+  return generateHash(
+    rows.map(r => [r.Account, r.Amount])
+  );
 }
 
 /*
@@ -249,6 +274,11 @@ async function syncBills({ realmId }) {
   const vendorMap = await getVendorMap(realmId);
   const accountMap = await getAccountMap(realmId);
 
+  /*
+  ========================================
+  LOAD DATA
+  ========================================
+  */
   const qboRes = await queryQuickBooks(
     realmId,
     "SELECT * FROM Bill MAXRESULTS 1000"
@@ -260,18 +290,17 @@ async function syncBills({ realmId }) {
   const excelRows = await getTableRowsNormalized(realmId, TABLE);
   const excel = excelRows.map(mapExcel);
 
-  const excelIds = new Set(excel.map(e => e.ID));
-  const excelHashes = new Set(excel.map(e => buildHash(e)));
+  const excelMap = new Map(excel.filter(x => x.ID).map(x => [x.ID, x]));
 
   /*
   ========================================
-  QBO → EXCEL
+  QBO → EXCEL INSERT
   ========================================
   */
   const toInsert = [];
 
   for (const q of qboRows) {
-    if (!excelIds.has(q.ID) && !excelHashes.has(buildHash(q))) {
+    if (!excelMap.has(q.ID)) {
       toInsert.push(toRow(q));
     }
   }
@@ -293,7 +322,7 @@ async function syncBills({ realmId }) {
 
   /*
   ========================================
-  CREATE + UPDATE
+  CONFLICT RESOLUTION
   ========================================
   */
   for (const [billNo, rows] of Object.entries(grouped)) {
@@ -332,35 +361,51 @@ async function syncBills({ realmId }) {
       continue;
     }
 
-    /*
-    ========================================
-    UPDATE
-    ========================================
-    */
     const qboBill = qboMap.get(existing.ID);
     if (!qboBill) continue;
 
-    const qboRows = mapQboBillToRows(qboBill);
+    const qboRowsLatest = mapQboBillToRows(qboBill);
 
-    const excelSig = generateHash(rows.map(r => [r.Account, r.Amount]));
-    const qboSig = generateHash(qboRows.map(r => [r.Account, r.Amount]));
+    const excelSig = buildSignature(rows);
+    const qboSig = buildSignature(qboRowsLatest);
 
     if (excelSig === qboSig) continue;
 
-    const qboTime = new Date(qboBill.MetaData?.LastUpdatedTime || 0).getTime();
-    const excelTime = new Date(existing.qb_modified_at || 0).getTime();
+    const qTime = toMillis(qboBill.MetaData?.LastUpdatedTime);
+    const eTime = toMillis(existing.qb_modified_at);
 
-    if (qboTime > excelTime) {
-      for (let i = 0; i < Math.min(rows.length, qboRows.length); i++) {
+    /*
+    ========================================
+    QB WINS
+    ========================================
+    */
+    if (qTime && eTime && qTime > eTime) {
+      console.log("⬇️ QB won (Bill):", existing.ID);
+
+      for (let i = 0; i < rows.length; i++) {
+        const q = qboRowsLatest[i] || qboRowsLatest[0];
+
         await updateRowByIndex(
           realmId,
           TABLE,
           rows[i].rowIndex,
-          toRow(qboRows[i])
+          toRow(q)
         );
       }
-      console.log("⬇️ QBO won (Bill):", existing.ID);
-    } else {
+
+      continue;
+    }
+
+    /*
+    ========================================
+    EXCEL WINS (WITH TOLERANCE)
+    ========================================
+    */
+    const diff = Math.abs((qTime || 0) - (eTime || 0));
+
+    if (diff < 1000 && excelSig !== qboSig) {
+      console.log("⬆️ Excel won (Bill):", existing.ID);
+
       const payload = await buildUpdatePayload(
         realmId,
         rows,
@@ -384,7 +429,25 @@ async function syncBills({ realmId }) {
         );
       }
 
-      console.log("⬆️ Excel updated Bill:", updated.Id);
+      continue;
+    }
+
+    /*
+    ========================================
+    FALLBACK → QB WINS
+    ========================================
+    */
+    console.log("⚠️ Fallback QB wins (Bill):", existing.ID);
+
+    for (let i = 0; i < rows.length; i++) {
+      const q = qboRowsLatest[i] || qboRowsLatest[0];
+
+      await updateRowByIndex(
+        realmId,
+        TABLE,
+        rows[i].rowIndex,
+        toRow(q)
+      );
     }
   }
 
